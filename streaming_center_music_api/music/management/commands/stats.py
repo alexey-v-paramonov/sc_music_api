@@ -53,3 +53,20 @@ class Command(BaseCommand):
         print(f'Total requests: {stats_musicbrainz_requests}')
         print(f'Found: {stats_musicbrainz_found}')
         print(f'Failed: {stats_musicbrainz_errors}')
+
+        # Added with the bounded lookup: which mode the callers use, whether
+        # they got usable artwork.
+        def value(name):
+            return int(r.get(name) or 0)
+
+        print('\n[Lookup modes]')
+        print(f'Artwork mode requests: {value("stats_artwork_mode_requests")}')
+        print(f'Full mode requests: {value("stats_full_requests")}')
+        print(f'Indexer requests: {value("stats_indexer_requests")}')
+        print(f'Responses with artwork: {value("stats_artwork_usable")}')
+
+        print('\n[Skipped providers]')
+        for provider in ('spotify', 'apple', 'soundexchange', 'musicbrainz'):
+            print(
+                f'{provider}: {value("stats_%s_skipped" % provider)}'
+            )
