@@ -291,3 +291,37 @@ CORS_URLS_REGEX = r"^/api/.*$"
 ARTIST_BLACKLIST = [
     "dima prokopov"
 ]
+
+# Music API provider lookups
+# ------------------------------------------------------------------------------
+# Server-side budget for one lookup. The artwork budget is deliberately below
+# the 2 s RadioPoint cover-art deadline: the rest of that deadline belongs to
+# the network and the proxy in front of this service.
+MUSIC_API_ARTWORK_BUDGET_SECONDS = env.float("MUSIC_API_ARTWORK_BUDGET_SECONDS", 1.5)
+MUSIC_API_FULL_BUDGET_SECONDS = env.float("MUSIC_API_FULL_BUDGET_SECONDS", 5.0)
+MUSIC_API_INDEXER_BUDGET_SECONDS = env.float("MUSIC_API_INDEXER_BUDGET_SECONDS", 27.0)
+# How long a timeout, provider error or budget cutoff keeps a lookup out of the
+# cache before it is attempted again.
+MUSIC_API_TRANSIENT_RETRY_SECONDS = env.int("MUSIC_API_TRANSIENT_RETRY_SECONDS", 60)
+
+# Per-provider timeouts, in seconds. Every call is also capped by the budget.
+MUSIC_API_SPOTIFY_TIMEOUT_SECONDS = env.float("MUSIC_API_SPOTIFY_TIMEOUT_SECONDS", 2.0)
+MUSIC_API_SPOTIFY_TOKEN_TIMEOUT_SECONDS = env.float(
+    "MUSIC_API_SPOTIFY_TOKEN_TIMEOUT_SECONDS", 2.0
+)
+MUSIC_API_APPLE_TIMEOUT_SECONDS = env.float("MUSIC_API_APPLE_TIMEOUT_SECONDS", 5.0)
+MUSIC_API_APPLE_STOREFRONT = env("MUSIC_API_APPLE_STOREFRONT", default="us")
+# Apple artwork URLs are refreshed after this long instead of bypassing the
+# cache for every Apple-sourced entry.
+MUSIC_API_APPLE_ARTWORK_REFRESH_SECONDS = env.int(
+    "MUSIC_API_APPLE_ARTWORK_REFRESH_SECONDS", 24 * 3600
+)
+MUSIC_API_LASTFM_TIMEOUT_SECONDS = env.float("MUSIC_API_LASTFM_TIMEOUT_SECONDS", 2.0)
+MUSIC_API_IFPI_TIMEOUT_SECONDS = env.float("MUSIC_API_IFPI_TIMEOUT_SECONDS", 2.0)
+MUSIC_API_MUSICBRAINZ_TIMEOUT_SECONDS = env.float(
+    "MUSIC_API_MUSICBRAINZ_TIMEOUT_SECONDS", 2.0
+)
+# Cooldown after MusicBrainz answers 429/503 without Retry-After.
+MUSIC_API_MUSICBRAINZ_COOLDOWN_SECONDS = env.int(
+    "MUSIC_API_MUSICBRAINZ_COOLDOWN_SECONDS", 60
+)

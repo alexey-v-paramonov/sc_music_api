@@ -23,3 +23,7 @@ django-cors-headers==3.10.0 # https://github.com/adamchainz/django-cors-headers
 spotipy==2.19.0
 musicbrainzngs==0.7.1
 apple-music-python==1.0.6
+# music/providers.py imports jwt directly for the Apple token. apple-music-python
+# already installs it; the pin is deliberately left to that dependency so the
+# two cannot disagree.
+PyJWT

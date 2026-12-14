@@ -1,59 +1,125 @@
+import hashlib
 import json
+import logging
 import string
-import requests
-import redis
-import spotipy
-import musicbrainzngs
-import applemusicpy
-import re 
-from difflib import SequenceMatcher as SM
 
+import redis
 from django.conf import settings
 from rest_framework import status
 from rest_framework.response import Response
 from rest_framework.views import APIView
-from spotipy.cache_handler import CacheFileHandler
-from spotipy.oauth2 import SpotifyClientCredentials
 
-# def has_cyrillic(text):
-#     return bool(re.search('[а-яА-Я]', text))
+from . import cache, lookup
+from .budget import Deadline
+
+logger = logging.getLogger(__name__)
+
+REDIS_SOCKET_TIMEOUT = 0.05
+REDIS_OPERATION_BUDGET = 2 * REDIS_SOCKET_TIMEOUT + 0.05
+
+
+class BudgetedRedis(redis.Redis):
+    """Start a Redis operation only if its socket timeouts fit the budget."""
+
+    def __init__(self, deadline):
+        super().__init__(
+            host="localhost",
+            port=6379,
+            db=0,
+            decode_responses=True,
+            socket_timeout=REDIS_SOCKET_TIMEOUT,
+            socket_connect_timeout=REDIS_SOCKET_TIMEOUT,
+            retry_on_timeout=False,
+        )
+        self.deadline = deadline
+
+    def execute_command(self, *args, **kwargs):
+        if self.deadline.remaining() <= REDIS_OPERATION_BUDGET:
+            raise TimeoutError("lookup budget exhausted for Redis")
+        return super().execute_command(*args, **kwargs)
+
+
+def redis_client(deadline):
+    return BudgetedRedis(deadline)
+
+
+def _budget(mode):
+    if mode == lookup.MODE_ARTWORK:
+        seconds = getattr(settings, "MUSIC_API_ARTWORK_BUDGET_SECONDS", 1.5)
+    elif mode == lookup.MODE_INDEXER:
+        seconds = getattr(settings, "MUSIC_API_INDEXER_BUDGET_SECONDS", 27.0)
+    else:
+        seconds = getattr(settings, "MUSIC_API_FULL_BUDGET_SECONDS", 5.0)
+    return Deadline(seconds)
+
+
+def _normalize_key(value):
+    return (
+        value.translate(str.maketrans("", "", string.punctuation))
+        .replace(" ", "")
+        .lower()
+    )
+
+
+def _counter_name(provider):
+    """Keep the counter names the existing dashboards already read."""
+    if provider == "ifpi":
+        return "soundexchange"
+    return provider
+
+
+def _stage_counters(stages):
+    """Counter names for the provider calls one request made.
+
+    A skipped provider (budget, cooldown, no credentials) did not make a call,
+    so it is counted separately instead of inflating ``requests``/``errors``.
+    """
+    names = []
+    for outcome in stages:
+        name = _counter_name(outcome.provider)
+        if outcome.skipped:
+            names.append("stats_%s_skipped" % name)
+            continue
+        names.append("stats_%s_requests" % name)
+        if outcome.fields:
+            names.append("stats_%s_found" % name)
+        if not outcome.ok:
+            names.append("stats_%s_errors" % name)
+    return names
+
+
+def _record_counters(client, names, deadline):
+    """Batch best-effort counters while there is time for Redis."""
+    if deadline.remaining() <= REDIS_OPERATION_BUDGET:
+        return
+    try:
+        pipe = client.pipeline()
+        for name in names:
+            pipe.incr(name)
+        if deadline.remaining() > REDIS_OPERATION_BUDGET:
+            pipe.execute()
+    except Exception as exc:  # noqa: BLE001 - counters must never break a lookup
+        logger.warning("music stats: batch increment failed: %s", exc)
+
 
 class MusicAPI(APIView):
 
     authentication_classes = ()
     permission_classes = ()
 
-    def is_successful_search(self, track_info):
-        return bool(
-            track_info.get("isrc")
-            or track_info.get("small_image")
-            or track_info.get("medium_image")
-            or track_info.get("large_image")
-        )
-
-    def is_everything_found(self, track_info):
-        return bool(
-            track_info.get("isrc")
-            and track_info.get("small_image")
-            and track_info.get("medium_image")
-            and track_info.get("large_image")
-        )
-
-    def is_clipart_complete(self, track_info):
-        return bool(
-            track_info.get("small_image")
-            and track_info.get("medium_image")
-            and track_info.get("large_image")
-        )
-
     def get(self, request):
-        # artist - title query
         q = request.query_params.get("q", "").strip()
-        # artist and title in separate params
         title = request.query_params.get("t", "").strip()
         artist = request.query_params.get("a", "").strip()
         force_search = request.query_params.get("f", "").strip() == "1"
-        
+        mode = request.query_params.get("mode", "").strip() or lookup.MODE_FULL
+
+        if mode not in lookup.MODES:
+            return Response(
+                {"detail": "unknown mode %r" % mode},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
         do_q = q and len(q) > 5
         if do_q and q.find(" - ") > 0:
             artist, title = (q.split(" - ")[0], " - ".join(q.split(" - ")[1:]))
@@ -63,192 +129,63 @@ class MusicAPI(APIView):
         if not (do_q or do_title_artist):
             return Response(status=status.HTTP_400_BAD_REQUEST)
 
-        if do_title_artist and artist.lower().strip() in settings.ARTIST_BLACKLIST:
+        if do_title_artist and artist.lower().strip() in getattr(
+            settings, "ARTIST_BLACKLIST", []
+        ):
             return Response(status=status.HTTP_400_BAD_REQUEST)
 
-        key = (q if do_q else f"{artist} - {title}").translate(str.maketrans("", "", string.punctuation)).replace(" ", "").lower()
-        r = redis.Redis(host="localhost", port=6379, db=0)
-        r.incr('stats_total_requests')
-        if not force_search:
-            cached_track_info = r.get(key)
-            if cached_track_info:
-                r.incr('stats_cached_responses')
-                data = json.loads(cached_track_info)
-                if data.get('source') != 'apple':
-                    data['cached'] = True
-                    data["key"] = key
-                    return Response(data)
-
-        track_info = {}
-        #if not has_cyrillic(q) and not has_cyrillic(artist) and not has_cyrillic(title):
-        # Spotify API
-        client_credentials_manager = SpotifyClientCredentials(
-            settings.SPOTIFY_CLIENT_ID,
-            settings.SPOTIFY_CLIENT_SECRET,
-            cache_handler=CacheFileHandler(cache_path="/tmp/spotify_token"),
-        )
-        spotify = spotipy.Spotify(
-            client_credentials_manager=client_credentials_manager, requests_timeout=2
-        )
-        results = None
-        r.incr('stats_spotify_requests')
-        try:
-            results = spotify.search(
-                q=(f"artist:{artist} track:{title}" if do_title_artist else q),
-                limit=1,
-                type="track"
-            )
-        except Exception as e:
-            r.incr('stats_spotify_errors')
-            pass
-
-        if results and results["tracks"]["items"]:
-            r.incr('stats_spotify_found')
-            track = results["tracks"]["items"][0]
-            ext_ids = track.get("external_ids", {})
-            track_info["source"] = "spotify"
-            track_info["isrc"] = ext_ids.get("isrc", None)
-            album = track.get("album", {})
-            if album.get("images", []) and len(album["images"]) >= 3:
-                track_info["small_image"] = album["images"][-1]["url"]
-                track_info["medium_image"] = album["images"][-2]["url"]
-                track_info["large_image"] = album["images"][-3]["url"]
-            album_title = album.get('name')
-            if album_title:
-                track_info["album"] = album_title
-
-        # Apple API
-        if not self.is_clipart_complete(track_info) or not track_info.get("isrc") or not track_info.get("album") and do_title_artist:
-            r.incr('stats_apple_requests')
-            apple = applemusicpy.AppleMusic(settings.APPLE_SECRET_KEY, settings.APPLE_KEY_ID, settings.APPLE_TEAM_ID, requests_timeout=5)
-            try:
-                results = apple.search(f"{artist} - {title}", types=['songs'], limit=1)
-            except Exception as e:
-                r.incr('stats_apple_errors')
-                pass
-            if results and results["results"].get('songs', []):
-                data = results["results"]["songs"]["data"][0]["attributes"]
-                found_artist = data.get('artistName', "").lower().strip()
-                if found_artist and SM(None, artist.lower().strip(), found_artist).ratio() > 0.8:
-                    r.incr('stats_apple_found')
-                    album_title = data.get('albumName')
-                    isrc = data.get('isrc')
-                    if album_title:
-                        track_info["album"] = album_title
-                    if isrc:
-                        track_info["isrc"] = isrc
-                    track_info["source"] = "apple"
-                    # Artwork
-                    if not self.is_clipart_complete(track_info):
-                        artwork = data.get('artwork')
-                        track_info["small_image"] = artwork["url"].format(w=150, h=150)
-                        track_info["medium_image"] = artwork["url"].format(w=500, h=500)
-                        track_info["large_image"] = artwork["url"].format(w=1200, h=1200)
-
-        # LastFM (no ISRC)
-        if not self.is_clipart_complete(track_info) and do_title_artist:
-            API_BASE = "https://ws.audioscrobbler.com/2.0/";
-            artist_q = artist
-            track_q = title
-            url = f"{API_BASE}?artist={artist_q}&track={track_q}&method=track.getInfo&api_key={settings.LASTFM_API_KEY}&format=json"
-            r.incr('stats_lastfm_requests')
-
-            try:
-                response = requests.get(url, timeout=2)
-                j = response.json()
-            except:
-                r.incr('stats_lastfm_errors')
-                response = None
-
-            if response and response.ok:
-                if j.get('track', {}).get('mbid'):
-                    track_info["track_mbid"] = j.get('track', {}).get('mbid')
-                album = j.get('track', {}).get('album')
-                if album:
-                    album_title = album.get('title')
-                    if album_title and not track_info.get("album"):
-                        track_info["album"] = album_title
-
-                    images = album.get('image')
-                    if images and len(images) > 2:
-                        r.incr('stats_lastfm_found')
-                        track_info["small_image"] = images[-3]["#text"]
-                        track_info["medium_image"] = images[-2]["#text"]
-                        track_info["large_image"] = images[-1]["#text"]
-                        track_info["source"] = "lastfm"
-
-        # Soundexchange API
-        if do_title_artist and not track_info.get("isrc"):
-            url = "https://isrcsearch.ifpi.org/#!/search"
-            client = requests.session()
-            r.incr('stats_soundexchange_requests')
-
-            try:
-                response = client.get(url, timeout=2)
-            except:
-                r.incr('stats_soundexchange_errors')
-            else:
-                if response.ok:
-                    url = "https://isrcsearch.ifpi.org/api/v1/search"
-                    data = {
-                        "number": 1,
-                        "searchFields": {
-                            "artistName": artist,
-                            "trackTitle": title,
-                        },
-                        "showReleases": 0,
-                        "start": 0,
-                    }
-                    try:
-                        response = client.post(
-                            url, json=data, timeout=2,
-                            headers={
-                                "x-csrftoken": client.cookies["csrftoken"],
-                                "referer": "https://isrcsearch.ifpi.org/"
-                            }
-                        )
-                    except:
-                        r.incr('stats_soundexchange_errors')
-                    else:
-                        if response.ok:
-                            docs = response.json().get("displayDocs", [])
-                            if docs and len(docs) > 0:
-                                track_info["isrc"] = docs[0].get("isrcCode")
-                                r.incr('stats_soundexchange_found')
-
-        # Use Musicbrainz for ISRC lookup
-        if not track_info.get("isrc") and hasattr(settings, "MUSICBRAINZ_AGENT"):
-            musicbrainzngs.set_useragent(settings.MUSICBRAINZ_AGENT, "0.1", settings.MUSICBRAINZ_AGENT_URL)
-            query = {"query": f"recording: {q}"}
-            if do_title_artist:
-                query = {
-                    "artist": artist,
-                    "recording": title
-                }
-            r.incr('stats_musicbrainz_requests')
-            try:
-                result = musicbrainzngs.search_recordings(**query, strict=True)
-            except:
-                r.incr('stats_musicbrainz_errors')
-                pass
-            else:
-                for mbr in result.get('recording-list', []):
-                    score = int(mbr.get('ext:score', 0))
-                    if score > 90:
-                        isrc = mbr.get('isrc-list', [])
-                        if isrc:
-                            r.incr('stats_musicbrainz_found')
-                            track_info['isrc'] = isrc[0]
-                            break
-
-        # Store into the cache if something was found
-        if self.is_successful_search(track_info):
-            track_info["q"] = q
-            track_info["a"] = artist
-            track_info["t"] = title
-            track_info["cached"] = False
-            track_info["key"] = key
-            r.set(key, json.dumps(track_info), ex=settings.TRACK_INFO_EXPIRE_SECONDS)
+        if mode == lookup.MODE_INDEXER:
+            metadata = (artist.casefold(), title.casefold()) if do_title_artist else (q.casefold(),)
+            digest = hashlib.sha256(json.dumps(metadata).encode()).hexdigest()
+            key = "music:indexer:" + digest
         else:
-            r.set(key, json.dumps(track_info), ex=settings.NOT_FOUND_INFO_EXPIRE_SECONDS)
-        return Response(track_info)
+            key = _normalize_key(q if do_q else "%s - %s" % (artist, title))
+        deadline = _budget(mode)
+        client = redis_client(deadline)
+
+        try:
+            result = lookup.run(
+                client,
+                key,
+                q=q,
+                artist=artist,
+                title=title,
+                mode=mode,
+                force=force_search,
+                deadline=deadline,
+            )
+        except Exception:  # noqa: BLE001 - never fail a lookup on cache trouble
+            logger.exception("music lookup failed; answering without the cache")
+            result = lookup.LookupResult(entry=cache.Entry(), cached=False)
+
+        payload = lookup.response_payload(
+            result.entry, q, artist, title, key, result.cached, mode
+        )
+        artwork = all(payload.get(name) for name in lookup.IMAGE_KEYS)
+
+        names = ["stats_total_requests"]
+        if result.cached:
+            names.append("stats_cached_responses")
+        names.extend(_stage_counters(result.stages))
+        counter = {
+            lookup.MODE_ARTWORK: "stats_artwork_mode_requests",
+            lookup.MODE_FULL: "stats_full_requests",
+            lookup.MODE_INDEXER: "stats_indexer_requests",
+        }
+        names.append(counter[mode])
+        if artwork:
+            names.append("stats_artwork_usable")
+        # The answer is already built; do not spend its last milliseconds on
+        # best-effort counters.
+        _record_counters(client, names, deadline)
+        logger.info(
+            "music lookup mode=%s cached=%s artwork=%s album=%s isrc=%s elapsed_ms=%d key=%s",
+            mode,
+            result.cached,
+            artwork,
+            bool(payload.get("album")),
+            bool(payload.get("isrc")),
+            deadline.elapsed_ms(),
+            key,
+        )
+        return Response(payload)
